@@ -1,0 +1,260 @@
+/********************
+  ПРОЕКТ: Сортировка мусора (ESP32 + DFPlayer + датчики)
+  Вариант: приоритет металла + цвет через "ближайший эталон",
+           с задержкой 4 секунды после обнаружения предмета.
+
+  ЛОГИКА:
+  1) FC-123 видит предмет (HIGH) → ставим флаг busy и ждём 4 секунды.
+  2) Сначала проверяем индуктивный датчик:
+       - если LOW → это МЕТАЛЛ (приоритет).
+  3) Если не металл → читаем цвет (усреднённо).
+       - если C > 2000 → БУМАГА.
+       - иначе считаем расстояние до эталонов:
+         ПЛАСТИК / СТЕКЛО / ПУСТО и выбираем ближайший.
+  4) Озвучиваем результат через DFPlayer.
+  5) Ждём, пока предмет уберут (FC-123 LOW), потом снова можно.
+
+  Пины ESP32:
+    DFPlayer TX  → GPIO26
+    DFPlayer RX  → GPIO14 через резистор 1 кОм
+    FC-123 DO    → GPIO25  (HIGH = предмет есть)
+    Metal sensor → GPIO27  (LOW = металл, NPN)
+    TCS34725 SDA → GPIO21
+    TCS34725 SCL → GPIO22
+********************/
+
+#include <Wire.h>
+#include "Adafruit_TCS34725.h"
+#include "DFRobotDFPlayerMini.h"
+#include <HardwareSerial.h>
+
+HardwareSerial mp3(2);
+DFRobotDFPlayerMini df;
+
+// ---------- Пины ----------
+#define PIN_FC123   25     // FC-123: HIGH = предмет есть
+#define PIN_METAL   27     // Индуктивный: LOW = металл (NPN)
+#define PIN_DFRX    26     // RX2 ESP32 (TX DFPlayer → сюда)
+#define PIN_DFTX    14     // TX2 ESP32 (через 1 кОм на RX DFPlayer)
+
+// ---------- ДАТЧИК ЦВЕТА ----------
+Adafruit_TCS34725 tcs(
+  TCS34725_INTEGRATIONTIME_50MS,
+  TCS34725_GAIN_4X
+);
+
+// Флаг "сейчас обрабатываем этот предмет"
+bool busy = false;
+
+// ---------- ЭТАЛОНЫ ДЛЯ КЛАССОВ (по твоим новым данным) ----------
+struct RefColor {
+  uint16_t r;
+  uint16_t g;
+  uint16_t b;
+  uint16_t c;
+};
+
+// Пластик: R≈292, G≈286, B≈237, C≈668
+RefColor refPlastic = { 292, 286, 237, 668 };
+
+// Стекло: примерно R≈234, G≈170, B≈103, C≈505
+RefColor refGlass   = { 234, 170, 103, 505 };
+
+// Бумага: очень яркая, R≈3938, G≈3305, B≈2138, C≈9469
+RefColor refPaper   = { 3938, 3305, 2138, 9469 };
+
+// Пусто (фон): R≈220, G≈242, B≈208, C≈683
+RefColor refEmpty   = { 220, 242, 208, 683 };
+
+// ---------- ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ ----------
+
+// Квадрат расстояния до эталона (без корня)
+uint32_t dist2(uint16_t r, uint16_t g, uint16_t b, uint16_t c, const RefColor &ref) {
+  int32_t dr = (int32_t)r - (int32_t)ref.r;
+  int32_t dg = (int32_t)g - (int32_t)ref.g;
+  int32_t db = (int32_t)b - (int32_t)ref.b;
+  int32_t dc = (int32_t)c - (int32_t)ref.c;
+  return (uint32_t)(dr * dr) +
+         (uint32_t)(dg * dg) +
+         (uint32_t)(db * db) +
+         (uint32_t)(dc * dc);
+}
+
+// Усреднённое измерение цвета
+void readColorAveraged(uint8_t samples,
+                       uint16_t &rOut, uint16_t &gOut,
+                       uint16_t &bOut, uint16_t &cOut) {
+  uint32_t sumR = 0, sumG = 0, sumB = 0, sumC = 0;
+
+  for (uint8_t i = 0; i < samples; i++) {
+    uint16_t r, g, b, c;
+    tcs.getRawData(&r, &g, &b, &c);
+    sumR += r;
+    sumG += g;
+    sumB += b;
+    sumC += c;
+    delay(40);
+  }
+
+  rOut = sumR / samples;
+  gOut = sumG / samples;
+  bOut = sumB / samples;
+  cOut = sumC / samples;
+
+  Serial.print("AVG R: "); Serial.print(rOut);
+  Serial.print(" G: ");    Serial.print(gOut);
+  Serial.print(" B: ");    Serial.print(bOut);
+  Serial.print(" C: ");    Serial.println(cOut);
+}
+
+// Определение материала по цвету
+String detectColorMaterial(uint16_t r, uint16_t g, uint16_t b, uint16_t c) {
+  uint16_t maxRGB = max(r, max(g, b));
+  uint16_t minRGB = min(r, min(g, b));
+  uint16_t spread = maxRGB - minRGB;
+
+  uint16_t neutral =
+    abs((int)r - (int)g) +
+    abs((int)r - (int)b) +
+    abs((int)g - (int)b);
+
+  Serial.print("spread=");  Serial.print(spread);
+  Serial.print(" neutral="); Serial.println(neutral);
+
+  // 1) Очень большая яркость → бумага
+  // (по твоим данным бумага всегда C ≈ 9000, а у остальных C < ~700)
+  if (c > 2000) {
+    Serial.println(" -> C очень большая, считаем это БУМАГА");
+    return "PAPER";
+  }
+
+  // 2) Считаем расстояния до Пластик / Стекло / Пусто
+  uint32_t dPlastic = dist2(r, g, b, c, refPlastic);
+  uint32_t dGlass   = dist2(r, g, b, c, refGlass);
+  uint32_t dEmpty   = dist2(r, g, b, c, refEmpty);
+
+  Serial.print("dPlastic="); Serial.print(dPlastic);
+  Serial.print(" dGlass=");  Serial.print(dGlass);
+  Serial.print(" dEmpty=");  Serial.println(dEmpty);
+
+  // 3) Выбираем ближайший эталон
+  String mat = "PLASTIC";
+  uint32_t dMin = dPlastic;
+
+  if (dGlass < dMin) {
+    dMin = dGlass;
+    mat = "GLASS";
+  }
+  if (dEmpty < dMin) {
+    dMin = dEmpty;
+    mat = "EMPTY";
+  }
+
+  // Если ближе всего "пусто" → считаем, что не распознали
+  if (mat == "EMPTY") {
+    return "UNKNOWN";
+  }
+
+  return mat;  // PLASTIC или GLASS
+}
+
+// ---------- Голосовые сообщения ----------
+void playVoice(const String &material) {
+  Serial.print("playVoice: ");
+  Serial.println(material);
+
+  if (material == "METAL") {
+    df.play(4);   // "Это металл. Положи в красный контейнер."
+  } else if (material == "PAPER") {
+    df.play(6);   // "Это бумага. Положи в белый контейнер."
+  } else if (material == "GLASS") {
+    df.play(5);   // "Это стекло. Положи в синий контейнер."
+  } else if (material == "PLASTIC") {
+    df.play(7);   // "Это пластик. Положи в жёлтый контейнер."
+  } else {
+    df.play(3);   // "Я не уверен. Попробуй другой предмет."
+  }
+}
+
+// -------------------- SETUP --------------------
+void setup() {
+  Serial.begin(115200);
+  delay(1000);
+
+  pinMode(PIN_FC123, INPUT);         // HIGH = предмет есть
+  pinMode(PIN_METAL, INPUT_PULLUP);  // LOW = металл (NPN датчик)
+
+  Wire.begin(21, 22);
+  if (!tcs.begin()) {
+    Serial.println("ОШИБКА: TCS34725 не найден!");
+    while (1) delay(100);
+  }
+  Serial.println("TCS34725 найден.");
+
+  mp3.begin(9600, SERIAL_8N1, PIN_DFRX, PIN_DFTX);
+  if (!df.begin(mp3)) {
+    Serial.println("ОШИБКА: DFPlayer не найден!");
+    while (1) delay(100);
+  }
+  df.volume(30);
+
+  Serial.println("Система запущена.");
+  df.play(1);  // стартовый звук (по желанию)
+  delay(2000);
+}
+
+// -------------------- LOOP --------------------
+void loop() {
+  bool objectPresent = (digitalRead(PIN_FC123) == HIGH);
+
+  // ПРЕДМЕТ ПОЯВИЛСЯ и ещё не обработан → делаем ОДНО сканирование
+  if (objectPresent && !busy) {
+    busy = true;
+    Serial.println("Предмет обнаружен, ждём 4 секунды...");
+
+    // ЖДЁМ 3 СЕКУНДЫ ПОСЛЕ ОБНАРУЖЕНИЯ
+    delay(3000);
+
+    // После 4 секунд ещё раз проверим, что предмет всё ещё есть
+    if (digitalRead(PIN_FC123) != HIGH) {
+      Serial.println("Предмет исчез до сканирования. Отмена.");
+      busy = false;
+      return;
+    }
+
+    Serial.println("Начинаем сканирование...");
+
+    // 1. Проверяем металл
+    bool metalPresent = (digitalRead(PIN_METAL) == LOW);
+    Serial.print("Индуктивный: ");
+    Serial.println(metalPresent ? "МЕТАЛЛ" : "НЕ металл");
+
+    // 2. Считываем цвет (усреднённо)
+    uint16_t r, g, b, c;
+    readColorAveraged(6, r, g, b, c);
+
+    // 3. Определяем итоговый материал
+    String finalMaterial;
+    if (metalPresent) {
+      finalMaterial = "METAL";  // приоритет
+    } else {
+      finalMaterial = detectColorMaterial(r, g, b, c);
+    }
+
+    Serial.print("Итоговый материал: ");
+    Serial.println(finalMaterial);
+
+    // 4. Проигрываем голос
+    playVoice(finalMaterial);
+
+    Serial.println("Ждём, пока ребёнок уберёт предмет...");
+  }
+
+  // ПРЕДМЕТ УБРАЛИ → выходим из busy, готов к следующему
+  if (busy && !objectPresent) {
+    busy = false;
+    Serial.println("Предмет убран. Готов к следующему.");
+  }
+
+  delay(50);
+}
